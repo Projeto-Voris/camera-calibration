@@ -28,6 +28,20 @@ else:
     )
 
 
+LUMA = np.array([0.2126, 0.7152, 0.0722])
+NEUTRAL_PATCHES = np.arange(18, 23)  # 19-23; black (24) is too offset/flare sensitive
+
+
+def srgb_to_linear(c: np.ndarray) -> np.ndarray:
+    c = np.asarray(c, dtype=np.float64)
+    return np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+
+
+def linear_to_srgb(c: np.ndarray) -> np.ndarray:
+    c = np.clip(np.asarray(c, dtype=np.float64), 0.0, 1.0)
+    return np.where(c <= 0.0031308, c * 12.92, 1.055 * c ** (1 / 2.4) - 0.055)
+
+
 def rgb_to_xyz(rgb: np.ndarray) -> np.ndarray:
     """
     Converte RGB linear sRGB [0, 1] em CIE XYZ (iluminante D65).
@@ -129,6 +143,17 @@ class ColorCalibration:
 
         self.S: Optional[np.ndarray] = None          # Matriz fonte capturada (3 x 24)
         self.CCM: Optional[np.ndarray] = None        # Matriz CCM calculada (3 x 3)
+        # Patches efetivamente medidos; ROIs ausentes não entram no ajuste nem nas métricas.
+        self.valid: Optional[np.ndarray] = None
+        # True para imagens lineares (Bayer12p decodificado em float): o ajuste é feito
+        # em luz linear contra o alvo linearizado, com exposição normalizada pelos neutros.
+        self.linear_input: bool = False
+        self.exposure_scale: float = 1.0             # só modo linear; NÃO faz parte da CCM
+        self.wb_gains: Optional[np.ndarray] = None   # só modo linear; (R, 1, B)
+        self.color_matrix: Optional[np.ndarray] = None  # só modo linear; CCM = C @ diag(wb)
+        self.camera_white: Optional[np.ndarray] = None
+        # Amplificação de ruído da CCM relativa a só balanço de branco (modo linear).
+        self.noise_gain: Optional[Dict[str, Any]] = None
         self.rectified_image: Optional[np.ndarray] = None
         self.rectified_rois: List[Tuple[int, int, int, int]] = []
         self.sample_points: List[Tuple[float, float]] = []
@@ -139,11 +164,19 @@ class ColorCalibration:
             raise ValueError(f"A matriz alvo deve ter formato (3, 24), recebido {T.shape}")
         self.T = T.astype(np.float64)
 
-    def set_source_matrix(self, S: np.ndarray):
-        """Define matriz de cores fonte da câmera (3, 24)."""
+    def set_source_matrix(self, S: np.ndarray, linear: bool = False,
+                          valid: Optional[np.ndarray] = None):
+        """Define matriz de cores fonte da câmera (3, 24).
+
+        :param linear: True se S estiver em luz linear (ex.: RAW), na mesma escala de max_val.
+        :param valid: máscara (24,) de patches medidos; padrão: todos os valores finitos.
+        """
         if S.shape != (3, 24):
             raise ValueError(f"A matriz fonte deve ter formato (3, 24), recebido {S.shape}")
         self.S = S.astype(np.float64)
+        self.linear_input = bool(linear)
+        finite = np.isfinite(self.S).all(axis=0)
+        self.valid = finite if valid is None else (np.asarray(valid, bool) & finite)
 
     def extract_patches_from_rois(
         self,
@@ -164,9 +197,14 @@ class ColorCalibration:
 
         is_bgr = len(image.shape) == 3 and image.shape[2] == 3
         h_img, w_img = image.shape[:2]
+        unit_float=(np.issubdtype(image.dtype,np.floating) and image.size>0
+                    and np.min(image)>=0 and np.max(image)<=1)
 
         patch_colors = []
         self.rectified_rois = []
+        valid = np.zeros(24, dtype=bool)
+        # Float images come from the Bayer12p reader: linear light, not sRGB.
+        self.linear_input = bool(np.issubdtype(image.dtype, np.floating))
 
         for idx, roi in enumerate(rois):
             if roi is None:
@@ -187,18 +225,22 @@ class ColorCalibration:
             if roi_crop.size == 0:
                 mean_color = np.array([0.0, 0.0, 0.0])
             else:
+                valid[idx] = True
                 mean_bgr = np.mean(roi_crop, axis=(0, 1))
                 if is_bgr:
                     mean_color = mean_bgr[::-1].copy()  # BGR → RGB
                 else:
                     mean_color = mean_bgr.copy()
 
+            if unit_float:
+                mean_color=mean_color*255.0
             if self.normalized:
                 mean_color = mean_color / 255.0
 
             patch_colors.append(mean_color)
 
         self.S = np.array(patch_colors, dtype=np.float64).T  # (3, 24)
+        self.valid = valid
         return self.S
 
     def extract_patches_from_corners(
@@ -241,6 +283,8 @@ class ColorCalibration:
         patch_colors = []
         self.rectified_rois = []
         self.sample_points = []
+        self.linear_input = bool(np.issubdtype(image.dtype, np.floating))
+        valid = np.zeros(24, dtype=bool)
 
         for idx in range(24):
             r = idx // cols
@@ -269,18 +313,22 @@ class ColorCalibration:
             if roi.size == 0:
                 mean_color = np.array([0.0, 0.0, 0.0])
             else:
+                valid[idx] = True
                 # Se imagem tiver 3 canais (BGR), converter para RGB
                 if len(image.shape) == 3 and image.shape[2] == 3:
                     mean_color = np.mean(roi, axis=(0, 1))[::-1]  # BGR para RGB
                 else:
                     mean_color = np.mean(roi, axis=(0, 1))
 
+            if self.linear_input:
+                mean_color = mean_color * 255.0  # float [0, 1] -> escala 0-255 como em ROIs
             if self.normalized:
                 mean_color = mean_color / 255.0
 
             patch_colors.append(mean_color)
 
         self.S = np.array(patch_colors, dtype=np.float64).T  # (3, 24)
+        self.valid = valid
         return self.S
 
     def extract_patches_interactive(
@@ -328,29 +376,52 @@ class ColorCalibration:
         cv2.destroyWindow(window_title)
         return self.extract_patches_from_corners(image, np.array(pts), target_size=target_size, roi_ratio=roi_ratio)
 
+    def _valid_mask(self) -> np.ndarray:
+        if self.valid is None:
+            return np.isfinite(self.S).all(axis=0)
+        return np.asarray(self.valid, bool) & np.isfinite(self.S).all(axis=0)
+
     def solve_ccm(
         self,
         method: str = "flir_least_squares",
-        weights: Optional[np.ndarray] = None
+        weights: Optional[np.ndarray] = None,
+        regularization: float = 0.0,
     ) -> np.ndarray:
         """
         Calcula a Matriz de Correção de Cor (CCM) 3x3 tal que:
             T = CCM * S
 
+        Apenas patches válidos (ROI definida) entram no ajuste.
+
         :param method:
             - 'flir_least_squares': Solução exata de mínimos quadrados descrita na nota de aplicação da FLIR:
                                    CCM = T * S^T * (S * S^T)^(-1)
-            - 'white_point_preserving': Mínimos quadrados com restrição de preservação do ponto branco:
-                                        cada linha do CCM soma exatamente 1.0 (soma_j CCM[i, j] = 1.0).
+            - 'white_point_preserving': Mínimos quadrados que preservam o neutro.
+                  Imagens 8 bits (já balanceadas): cada linha do CCM soma 1.0.
+                  Imagens lineares/RAW: CCM = C @ diag(wb), com wb medido nos patches
+                  19–23 e linhas de C somando 1 (cinza da câmera -> cinza).
             - 'weighted_least_squares': Mínimos quadrados ponderados por pesos por patch.
         :param weights: Vetor de pesos (24,) opcional para dar maior importância a certos patches.
+        :param regularization: só modo linear + white_point_preserving. Penaliza ||C - I||²
+                  (ver src/ccm_noise.py); valores maiores reduzem a amplificação de ruído.
         :return: Matriz CCM (3, 3).
         """
         if self.S is None:
             raise ValueError("Matriz fonte S não definida. Chame extract_patches_* ou set_source_matrix primeiro.")
 
-        T = self.T  # (3, 24)
-        S = self.S  # (3, 24)
+        valid = self._valid_mask()
+        if valid.sum() < 4:
+            raise ValueError(f"Apenas {int(valid.sum())} patches válidos; defina mais ROIs.")
+        if weights is None and method == "weighted_least_squares":
+            # Peso padrão: patches neutros (19 a 24) com peso maior (2.0), outros peso 1.0
+            weights = np.ones(24, dtype=np.float64)
+            weights[18:24] = 2.0
+
+        if self.linear_input:
+            return self._solve_linear(method, weights, regularization, valid)
+
+        T = self.T[:, valid]  # (3, N)
+        S = self.S[:, valid]  # (3, N)
 
         if method == "flir_least_squares":
             # Fórmula direta da aplicação FLIR:
@@ -367,7 +438,7 @@ class ColorCalibration:
             # Minimiza ||S^T * x_i - T_i^T||^2 sujeito a C * x_i = 1, onde C = [1, 1, 1]
             # Solução analítica fechada via multiplicador de Lagrange:
             # x_i = (A^T A)^(-1) A^T b + (A^T A)^(-1) C^T [C (A^T A)^(-1) C^T]^(-1) (1 - C (A^T A)^(-1) A^T b)
-            A = S.T  # (24, 3)
+            A = S.T  # (N, 3)
             ATA = A.T @ A  # (3, 3)
             ATA_inv = np.linalg.pinv(ATA)
             C = np.array([[1.0, 1.0, 1.0]])  # (1, 3)
@@ -377,7 +448,7 @@ class ColorCalibration:
 
             ccm_rows = []
             for i in range(3):
-                b = T[i, :].reshape(-1, 1)  # (24, 1)
+                b = T[i, :].reshape(-1, 1)  # (N, 1)
                 x_unconstrained = ATA_inv @ A.T @ b  # (3, 1)
                 constraint_diff = 1.0 - (C @ x_unconstrained)[0, 0]
                 x_constrained = x_unconstrained + scale * constraint_diff
@@ -386,11 +457,7 @@ class ColorCalibration:
             self.CCM = np.array(ccm_rows, dtype=np.float64)
 
         elif method == "weighted_least_squares":
-            if weights is None:
-                # Peso padrão: patches neutros (19 a 24) com peso maior (2.0), outros peso 1.0
-                weights = np.ones(24, dtype=np.float64)
-                weights[18:24] = 2.0
-            W = np.diag(weights)
+            W = np.diag(np.asarray(weights, dtype=np.float64)[valid])
             S_W = S @ W
             self.CCM = (T @ W @ S.T) @ np.linalg.pinv(S_W @ S.T)
 
@@ -398,6 +465,70 @@ class ColorCalibration:
             raise ValueError(f"Método desconhecido: {method}")
 
         return self.CCM
+
+    def _solve_linear(self, method, weights, regularization, valid) -> np.ndarray:
+        """Ajuste em luz linear para imagens RAW (ver docstring de solve_ccm)."""
+        if __package__:
+            from .ccm_noise import noise_amplification
+        else:
+            from ccm_noise import noise_amplification
+
+        T_lin = srgb_to_linear(self.T / self.max_val) * self.max_val  # (3, 24)
+        neutral = np.zeros(24, dtype=bool)
+        neutral[NEUTRAL_PATCHES] = True
+        neutral &= valid
+        if not neutral.any():
+            raise ValueError("Imagem linear/RAW: marque ao menos um patch neutro (19–23) "
+                             "para estimar exposição e balanço de branco.")
+        level = LUMA @ T_lin                                   # luminância alvo (24,)
+        exposure = float(np.median(level[neutral] / np.maximum(LUMA @ self.S[:, neutral], 1e-12)))
+        X = (self.S * exposure)[:, valid].T                    # (N, 3)
+        Y = T_lin[:, valid].T                                  # (N, 3)
+        # Resposta da câmera a um neutro de luminância unitária -> ganhos de balanço de branco.
+        white = np.median((self.S * exposure)[:, neutral] / level[neutral], axis=1)
+        if not np.isfinite(white).all() or np.any(white <= 0):
+            raise ValueError('Patches neutros sem sinal válido em todos os canais.')
+        if np.linalg.matrix_rank(X) < 3:
+            raise ValueError('Patches sem diversidade de cores suficiente para uma CCM.')
+        wb = 1.0 / white
+
+        if method == "white_point_preserving":
+            Xw = X * wb
+            Z = np.linalg.svd(np.ones((1, 3)))[2][1:].T        # base de {u : soma(u) = 0}
+            A = Xw @ Z
+            reg = regularization * len(Xw) * float(np.mean(Xw ** 2)) * np.eye(2)
+            V = np.linalg.solve(A.T @ A + reg, A.T @ (Y - Xw))
+            C = np.eye(3) + (Z @ V).T
+        elif method == "flir_least_squares":
+            C = np.linalg.lstsq(X, Y, rcond=None)[0].T / wb[None, :]
+        elif method == "weighted_least_squares":
+            w = np.asarray(weights, dtype=np.float64)[valid]
+            M = (Y.T * w) @ X @ np.linalg.pinv((X.T * w) @ X)
+            C = M / wb[None, :]
+        else:
+            raise ValueError(f"Método desconhecido: {method}")
+
+        # Normaliza wb para G = 1 e passa o fator restante para a exposição (fora da CCM).
+        self.wb_gains = wb / wb[1]
+        self.exposure_scale = exposure * wb[1]
+        self.color_matrix = C
+        self.camera_white = white
+        self.CCM = C * self.wb_gains[None, :]
+        naf, naf_luma = noise_amplification(C, white)
+        self.noise_gain = dict(per_channel=naf.tolist(), max=float(np.max(naf)),
+                               luminance=float(naf_luma))
+        return self.CCM
+
+    def display_colors(self) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """(alvo, capturado, corrigido) em sRGB codificado, escala 0..max_val, formato (3, 24)."""
+        if self.S is None or self.CCM is None:
+            raise ValueError("S e CCM precisam estar definidos.")
+        if not self.linear_input:
+            return self.T, self.S, self.apply_ccm(self.S)
+        mv = self.max_val
+        raw = self.S * self.exposure_scale
+        corrected = np.clip(self.CCM @ raw, 0.0, mv)
+        return self.T, linear_to_srgb(raw / mv) * mv, linear_to_srgb(corrected / mv) * mv
 
     def apply_ccm(self, rgb: np.ndarray) -> np.ndarray:
         """
@@ -425,55 +556,72 @@ class ColorCalibration:
         if self.CCM is None:
             raise ValueError("CCM não calculada.")
 
+        # RAW: o ISP aplica BalanceRatio (wb) antes da matriz, então a câmera recebe C,
+        # não C @ diag(wb); senão o balanço de branco seria aplicado duas vezes.
+        matrix = self.color_matrix if (self.linear_input and self.color_matrix is not None) else self.CCM
         gains = {}
         for name, r, c in self.GAIN_NAMES:
-            gains[name] = float(self.CCM[r, c])
+            gains[name] = float(matrix[r, c])
         return gains
+
+    def get_balance_ratios(self) -> Optional[Dict[str, float]]:
+        """BalanceRatioRed/Blue (relativos ao verde) medidos nos neutros; só modo linear."""
+        if not self.linear_input or self.wb_gains is None:
+            return None
+        return {"BalanceRatioRed": float(self.wb_gains[0]), "BalanceRatioBlue": float(self.wb_gains[2])}
 
     def evaluate_metrics(self) -> Dict[str, Any]:
         """
-        Avalia as métricas de erro antes e depois da calibração:
-          - RMSE RGB
+        Avalia as métricas de erro antes e depois da calibração, só nos patches válidos:
+          - RMSE RGB (valores sRGB codificados, 0..max_val)
           - Erro Máximo RGB
           - Delta E CIE76 médio e máximo
+        Listas por patch têm 24 entradas; patches sem ROI recebem NaN.
+        Em modo linear, "antes" é a imagem RAW normalizada em exposição, sem balanço de branco.
         """
         if self.S is None or self.CCM is None:
             raise ValueError("S e CCM precisam estar definidos.")
 
-        S_corrected = self.apply_ccm(self.S)
+        valid = self._valid_mask()
+        T, S_before, S_corrected = self.display_colors()
+        T, S_before, S_corrected = T[:, valid], S_before[:, valid], S_corrected[:, valid]
 
         # Erro RGB
-        err_before = np.linalg.norm(self.T - self.S, axis=0)
-        err_after = np.linalg.norm(self.T - S_corrected, axis=0)
+        err_before = np.linalg.norm(T - S_before, axis=0)
+        err_after = np.linalg.norm(T - S_corrected, axis=0)
 
         rmse_before = float(np.sqrt(np.mean(err_before ** 2)))
         rmse_after = float(np.sqrt(np.mean(err_after ** 2)))
 
         # Delta E CIELAB
-        de_before = calculate_delta_e76(self.T, self.S, max_val=self.max_val)
-        de_after = calculate_delta_e76(self.T, S_corrected, max_val=self.max_val)
+        de_before = calculate_delta_e76(T, S_before, max_val=self.max_val)
+        de_after = calculate_delta_e76(T, S_corrected, max_val=self.max_val)
 
-        mean_de_before = float(np.mean(de_before))
-        mean_de_after = float(np.mean(de_after))
-        max_de_before = float(np.max(de_before))
-        max_de_after = float(np.max(de_after))
+        def full(values):
+            out = np.full(24, np.nan)
+            out[valid] = values
+            return out.tolist()
 
         improvement_pct = float((1.0 - (rmse_after / max(1e-6, rmse_before))) * 100.0)
 
         return {
+            "valid_patches": int(valid.sum()),
+            "input_domain": "linear" if self.linear_input else "sRGB",
+            "exposure_scale": float(self.exposure_scale),
+            "noise_gain": self.noise_gain,
             "rmse_before": rmse_before,
             "rmse_after": rmse_after,
             "max_err_before": float(np.max(err_before)),
             "max_err_after": float(np.max(err_after)),
-            "delta_e_mean_before": mean_de_before,
-            "delta_e_mean_after": mean_de_after,
-            "delta_e_max_before": max_de_before,
-            "delta_e_max_after": max_de_after,
+            "delta_e_mean_before": float(np.mean(de_before)),
+            "delta_e_mean_after": float(np.mean(de_after)),
+            "delta_e_max_before": float(np.max(de_before)),
+            "delta_e_max_after": float(np.max(de_after)),
             "improvement_pct": improvement_pct,
-            "per_patch_err_before": err_before.tolist(),
-            "per_patch_err_after": err_after.tolist(),
-            "per_patch_de_before": de_before.tolist(),
-            "per_patch_de_after": de_after.tolist(),
+            "per_patch_err_before": full(err_before),
+            "per_patch_err_after": full(err_after),
+            "per_patch_de_before": full(de_before),
+            "per_patch_de_after": full(de_after),
         }
 
     def export_flir_yaml(self, filepath: str, camera_name: str = "FLIR_Blackfly_S") -> None:
@@ -501,12 +649,14 @@ class ColorCalibration:
                 "color_transformation_selector": "RGBtoRGB",
                 "gains": gains
             },
+            "input_domain": "linear" if self.linear_input else "sRGB",
             "color_correction_matrix": [
                 [float(self.CCM[0, 0]), float(self.CCM[0, 1]), float(self.CCM[0, 2])],
                 [float(self.CCM[1, 0]), float(self.CCM[1, 1]), float(self.CCM[1, 2])],
                 [float(self.CCM[2, 0]), float(self.CCM[2, 1]), float(self.CCM[2, 2])]
             ],
             "validation_metrics": {
+                "valid_patches": metrics["valid_patches"],
                 "rmse_before": metrics["rmse_before"],
                 "rmse_after": metrics["rmse_after"],
                 "delta_e_mean_before": metrics["delta_e_mean_before"],
@@ -515,61 +665,31 @@ class ColorCalibration:
             }
         }
 
+        if self.linear_input:
+            ratios = self.get_balance_ratios()
+            data["flir_camera_settings"]["balance_white_auto"] = "Off"
+            data["flir_camera_settings"].update(ratios)
+            data["linear_calibration"] = {
+                "model": "linear_sRGB = color_matrix @ diag(white_balance_gains) @ raw * exposure_scale",
+                "white_balance_gains": [float(v) for v in self.wb_gains],
+                "color_matrix": self.color_matrix.tolist(),
+                "exposure_scale": float(self.exposure_scale),
+                "exposure_note": "Brilho vem do tempo de exposição, não da CCM (exposure_scale é só desta imagem).",
+                "noise_gain_vs_white_balance_only": self.noise_gain,
+            }
+
         os.makedirs(os.path.dirname(os.path.abspath(filepath)), exist_ok=True)
         with open(filepath, "w", encoding="utf-8") as f:
             yaml.dump(data, f, default_flow_style=False, sort_keys=False)
         print(f"Parâmetros FLIR salvos com sucesso em: {filepath}")
 
-    def generate_pyspin_snippet(self) -> str:
-        """
-        Gera o código Python (PySpin) pronto para configurar os nós da câmera conectada.
-        """
-        gains = self.get_flir_gains()
-        snippet = f'''# ==============================================================================
-# Código PySpin para carregar a matriz CCM calculada na câmera FLIR Blackfly S
-# ==============================================================================
-import PySpin
-
-def apply_custom_ccm_to_camera(nodemap):
-    """
-    Configura a Matriz de Correção de Cor (CCM) calculada via nó GenICam.
-    """
-    # 1. Habilitar ISP
-    node_isp_enable = PySpin.CBooleanPtr(nodemap.GetNode("IspEnable"))
-    if PySpin.IsAvailable(node_isp_enable) and PySpin.IsWritable(node_isp_enable):
-        node_isp_enable.SetValue(True)
-        print("IspEnable definido como True")
-
-    # 2. Habilitar Color Transformation
-    node_color_transform_enable = PySpin.CBooleanPtr(nodemap.GetNode("ColorTransformationEnable"))
-    if PySpin.IsAvailable(node_color_transform_enable) and PySpin.IsWritable(node_color_transform_enable):
-        node_color_transform_enable.SetValue(True)
-        print("ColorTransformationEnable definido como True")
-
-    # 3. Definir Light Source como 'Custom'
-    node_light_source = PySpin.CEnumerationPtr(nodemap.GetNode("RgbTransformLightSource"))
-    if PySpin.IsAvailable(node_light_source) and PySpin.IsWritable(node_light_source):
-        entry_custom = node_light_source.GetEntryByName("Custom")
-        if PySpin.IsAvailable(entry_custom) and PySpin.IsReadable(entry_custom):
-            node_light_source.SetIntValue(entry_custom.GetValue())
-            print("RgbTransformLightSource definido como Custom")
-
-    # 4. Configurar cada ganho da matriz CCM
-    node_val_selector = PySpin.CEnumerationPtr(nodemap.GetNode("ColorTransformationValueSelector"))
-    node_value = PySpin.CFloatPtr(nodemap.GetNode("ColorTransformationValue"))
-
-    gains = {gains}
-
-    for gain_name, gain_val in gains.items():
-        entry_gain = node_val_selector.GetEntryByName(gain_name)
-        if PySpin.IsAvailable(entry_gain) and PySpin.IsReadable(entry_gain):
-            node_val_selector.SetIntValue(entry_gain.GetValue())
-            node_value.SetValue(gain_val)
-            print(f"  {{gain_name}} = {{gain_val:.5f}}")
-
-    print("CCM personalizada configurada na câmera FLIR com sucesso!")
-'''
-        return snippet
+    def generate_pyspin_snippet(self, camera="Esquerda", metadata=None, source_images=()) -> str:
+        """Generate the same validated, serial-targeted script used by the GUI."""
+        if __package__:
+            from .spinnaker_color_export import calibration_config, generate_pyspin_script
+        else:
+            from spinnaker_color_export import calibration_config, generate_pyspin_script
+        return generate_pyspin_script(calibration_config(self,camera,metadata,source_images))
 
     def plot_calibration_results(self, save_path: str = "output/color_calibration_results.png") -> None:
         """
@@ -582,7 +702,8 @@ def apply_custom_ccm_to_camera(nodemap):
         if self.S is None or self.CCM is None:
             raise ValueError("S e CCM precisam estar definidos.")
 
-        S_corrected = self.apply_ccm(self.S)
+        T_disp, S_disp, C_disp = self.display_colors()
+        valid = self._valid_mask()
         metrics = self.evaluate_metrics()
 
         fig = plt.figure(figsize=(16, 11))
@@ -599,10 +720,13 @@ def apply_custom_ccm_to_camera(nodemap):
         ax1.set_yticklabels(["Corrigido", "Capturado", "Alvo"], fontsize=9, fontweight="bold")
 
         for idx in range(24):
-            # Normalizar para [0, 1] no plot
-            t_col = np.clip(self.T[:, idx] / self.max_val, 0.0, 1.0)
-            s_col = np.clip(self.S[:, idx] / self.max_val, 0.0, 1.0)
-            c_col = np.clip(S_corrected[:, idx] / self.max_val, 0.0, 1.0)
+            # Normalizar para [0, 1] no plot (valores já codificados em sRGB)
+            t_col = np.clip(T_disp[:, idx] / self.max_val, 0.0, 1.0)
+            if valid[idx]:
+                s_col = np.clip(S_disp[:, idx] / self.max_val, 0.0, 1.0)
+                c_col = np.clip(C_disp[:, idx] / self.max_val, 0.0, 1.0)
+            else:  # patch sem ROI: cinza neutro
+                s_col = c_col = (0.5, 0.5, 0.5)
 
             # Patch alvo (y: 2 a 3)
             rect_t = patches.Rectangle((idx, 2), 1, 1, facecolor=t_col, edgecolor="none")
@@ -659,7 +783,10 @@ def apply_custom_ccm_to_camera(nodemap):
             f"  RMSE RGB: {metrics['rmse_before']:.2f} -> {metrics['rmse_after']:.2f} "
             f"({metrics['improvement_pct']:.1f}% melhoria)\n"
             f"  Delta E CIE76 Médio: {metrics['delta_e_mean_before']:.2f} -> {metrics['delta_e_mean_after']:.2f}\n"
-            f"  Delta E CIE76 Máximo: {metrics['delta_e_max_before']:.2f} -> {metrics['delta_e_max_after']:.2f}"
+            f"  Delta E CIE76 Máximo: {metrics['delta_e_max_before']:.2f} -> {metrics['delta_e_max_after']:.2f}\n"
+            f"  Patches válidos: {metrics['valid_patches']}/24 | entrada: {metrics['input_domain']}"
+            + (f"\n  Ruído vs só balanço de branco: x{metrics['noise_gain']['max']:.2f}"
+               f" (luminância x{metrics['noise_gain']['luminance']:.2f})" if metrics['noise_gain'] else "")
         )
         ax3.text(0.02, 0.95, ccm_text, fontfamily="monospace", fontsize=9, va="top",
                  bbox=dict(boxstyle="round,pad=0.6", fc="#f4f7f6", ec="#b0c4de", lw=1.5))

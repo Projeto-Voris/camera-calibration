@@ -3,7 +3,8 @@ GUI Interativo de Calibração de Cor Macbeth para Câmeras FLIR.
 
 Fluxo:
   1. Abrir imagem (Ctrl+O ou botão).
-  2. Selecionar patch na lista lateral (clique, Tab/Shift+Tab, ↑/↓).
+  2. Usar "Detectar 24 patches" ou "4 cantos → 24 caixas" e revisar as ROIs.
+     Alternativamente, selecionar patch na lista lateral (clique, Tab/Shift+Tab, ↑/↓).
   3. Desenhar bounding box na imagem (clicar e arrastar).
   4. Repetir para todos os 24 patches (mínimo 8 para calibrar).
   5. Clicar em "Calibrar" ou pressionar Space.
@@ -22,6 +23,7 @@ Atalhos de teclado:
 
 import os
 import json
+from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 from typing import List, Optional, Tuple, Dict
@@ -29,17 +31,28 @@ import numpy as np
 import cv2
 from PIL import Image, ImageTk
 import matplotlib
-matplotlib.use("TkAgg")
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 import matplotlib.patches as mpatches
 
 if __package__:
     from .macbeth_generator import MACBETH_PATCHES
+    from .calibration_image_io import read_color_image, raw_settings, MissingRawMetadata, ask_raw_settings, display_bgr, IMAGE_TYPES, is_raw
     from .color_calibration import ColorCalibration
+    from .color_session_io import resolve_image_input, camera_identity, input_encoding, linearize_image
+    from .calibration_image_io import SESSION_TYPES, read_capture_metadata
+    from .spinnaker_color_export import calibration_config, export_spinnaker_bundle
+    from .multi_image_color import sample_image
+    from .color_chart_detection import chart_rois, detect_chart_rois
 else:
     from macbeth_generator import MACBETH_PATCHES
+    from calibration_image_io import read_color_image, raw_settings, MissingRawMetadata, ask_raw_settings, display_bgr, IMAGE_TYPES, is_raw
     from color_calibration import ColorCalibration
+    from color_session_io import resolve_image_input, camera_identity, input_encoding, linearize_image
+    from calibration_image_io import SESSION_TYPES, read_capture_metadata
+    from spinnaker_color_export import calibration_config, export_spinnaker_bundle
+    from multi_image_color import sample_image
+    from color_chart_detection import chart_rois, detect_chart_rois
 
 
 # ─────────────────────────── colour helpers ───────────────────────────────────
@@ -61,8 +74,7 @@ def luminance(r, g, b) -> float:
 
 def enhance_dark_preview(image: np.ndarray, exposure: float = 0.0) -> np.ndarray:
     """Brighten the display in stops without modifying calibration pixels."""
-    lut = np.clip(np.arange(256, dtype=np.float64) * 2.0 ** exposure, 0, 255).astype(np.uint8)
-    return cv2.LUT(image, lut)
+    return display_bgr(image, exposure)
 
 
 # ─────────────────────────── ImageCanvas ──────────────────────────────────────
@@ -97,6 +109,8 @@ class ImageCanvas(tk.Frame):
         self._tk_image = None  # keep reference
 
         # ROI drawing state
+        self._corner_callback = None
+        self._corners = []
         self._draw_start: Optional[Tuple[int, int]] = None  # canvas coords
         self._draw_rect_id = None
         self._active_patch: int = 0
@@ -136,6 +150,7 @@ class ImageCanvas(tk.Frame):
 
     def load_image(self, cv_img: np.ndarray):
         """Load a new BGR image and reset all ROIs."""
+        self.cancel_corner_selection()
         self._cv_image = cv_img
         self._rois = [None] * 24
         self._rect_ids.clear()
@@ -143,6 +158,22 @@ class ImageCanvas(tk.Frame):
         self._zoom = 1.0
         self._fit_image()
         self._redraw_canvas()
+
+    def set_rois(self, rois):
+        self._cancel_draw()
+        self._rois = list(rois)
+        self._redraw_all_rois()
+
+    def start_corner_selection(self, callback):
+        self._cancel_draw()
+        self.cancel_corner_selection()
+        self._corner_callback = callback
+        self._canvas.focus_set()
+
+    def cancel_corner_selection(self):
+        self._corner_callback = None
+        self._corners = []
+        self._canvas.delete("corner")
 
     def set_active_patch(self, idx: int):
         self._active_patch = idx
@@ -240,6 +271,19 @@ class ImageCanvas(tk.Frame):
         if self._cv_image is None:
             return
         ix, iy = self._canvas_to_img(event.x, event.y)
+        if self._corner_callback is not None:
+            height, width = self._cv_image.shape[:2]
+            if not (0 <= ix < width and 0 <= iy < height):
+                return
+            self._corners.append((ix, iy))
+            x, y = self._img_to_canvas(ix, iy)
+            self._canvas.create_oval(x-4, y-4, x+4, y+4, fill="yellow", tags="corner")
+            self._canvas.create_text(x+10, y, text=str(len(self._corners)), fill="yellow", tags="corner")
+            if len(self._corners) == 4:
+                callback, corners = self._corner_callback, self._corners[:]
+                self.cancel_corner_selection()
+                callback(corners)
+            return
         self._draw_start = (ix, iy)
         if self._draw_rect_id:
             self._canvas.delete(self._draw_rect_id)
@@ -289,6 +333,7 @@ class ImageCanvas(tk.Frame):
         self._on_roi_drawn(self._active_patch, x, y, w, h)
 
     def _cancel_draw(self, event=None):
+        self.cancel_corner_selection()
         self._draw_start = None
         if self._draw_rect_id:
             self._canvas.delete(self._draw_rect_id)
@@ -471,7 +516,7 @@ class CalibrationResultsPanel(tk.Frame):
             self._canvas_widget.get_tk_widget().destroy()
         self._placeholder.pack_forget()
 
-        S_corrected = calib.apply_ccm(calib.S)
+        target_colors, source_colors, S_corrected = calib.display_colors()
         metrics = calib.evaluate_metrics()
 
         fig, axes = plt.subplots(2, 1, figsize=(5.5, 7),
@@ -495,8 +540,8 @@ class CalibrationResultsPanel(tk.Frame):
                              fontweight="bold", color="#cccccc")
 
         for idx in range(24):
-            t_col = np.clip(calib.T[:, idx] / calib.max_val, 0.0, 1.0)
-            s_col = np.clip(calib.S[:, idx] / calib.max_val, 0.0, 1.0)
+            t_col = np.clip(target_colors[:, idx] / calib.max_val, 0.0, 1.0)
+            s_col = np.clip(source_colors[:, idx] / calib.max_val, 0.0, 1.0)
             c_col = np.clip(S_corrected[:, idx] / calib.max_val, 0.0, 1.0)
             ax0.add_patch(mpatches.Rectangle((idx, 2), 1, 1, facecolor=t_col, edgecolor="none"))
             ax0.add_patch(mpatches.Rectangle((idx, 1), 1, 1, facecolor=s_col, edgecolor="none"))
@@ -553,10 +598,10 @@ class CcmInfoPanel(tk.Frame):
         if calib.CCM is None:
             return
         gains = calib.get_flir_gains()
-        m = calib.CCM
+        m = calib.color_matrix if calib.color_matrix is not None else calib.CCM
         metrics = calib.evaluate_metrics()
         lines = [
-            "  CCM  |   R      G      B  ",
+            "  CCM câmera | R     G     B",
             f"  R    | {m[0,0]:+.4f} {m[0,1]:+.4f} {m[0,2]:+.4f}",
             f"  G    | {m[1,0]:+.4f} {m[1,1]:+.4f} {m[1,2]:+.4f}",
             f"  B    | {m[2,0]:+.4f} {m[2,1]:+.4f} {m[2,2]:+.4f}",
@@ -574,6 +619,11 @@ class CcmInfoPanel(tk.Frame):
             f"  ΔE médio: {metrics['delta_e_mean_before']:.2f}→"
             f"{metrics['delta_e_mean_after']:.2f}",
         ]
+        if calib.wb_gains is not None:
+            lines += [f"  WB R={calib.wb_gains[0]:.4f} B={calib.wb_gains[2]:.4f}",
+                      f"  Exposição x{calib.exposure_scale:.2f} (fora da CCM)"]
+        if calib.noise_gain:
+            lines.append(f"  Ruído relativo: x{calib.noise_gain['max']:.2f}")
         self._text.config(state=tk.NORMAL)
         self._text.delete("1.0", tk.END)
         self._text.insert(tk.END, "\n".join(lines))
@@ -603,6 +653,14 @@ class ColorCalibrationApp(tk.Tk):
         self._undo_stack: List[Tuple[int, Optional[Tuple]]] = []  # (patch_idx, prev_roi)
         self._camera = "Esquerda"
         self._sessions = {}
+        self._raw_defaults = {}
+        self._raw_configs = {}
+        self._metadata_paths = {}
+        self._capture_metadata = {}
+        self._metadata = {}
+        self._input_encoding = tk.StringVar(value="sRGB")
+        self._export_selection = tk.StringVar(value="Câmera atual")
+        self._identity_var = tk.StringVar(value="JSON: nenhum • serial não informado")
         self._camera_var = tk.StringVar(value=self._camera)
         self._exposure = tk.DoubleVar(value=0.0)
         self._ccm_method = tk.StringVar(value="white_point_preserving")
@@ -622,7 +680,7 @@ class ColorCalibrationApp(tk.Tk):
                        font=("Helvetica", 9), activebackground="#777",
                        activeforeground="white", cursor="hand2")
 
-        tk.Button(toolbar, text="📂 Abrir Imagem", command=self._open_image, **btn_cfg).pack(side=tk.LEFT, padx=(4, 2))
+        tk.Button(toolbar, text="📂 Abrir Imagem / JSON", command=self._open_image, **btn_cfg).pack(side=tk.LEFT, padx=(4, 2))
         tk.Button(toolbar, text="🗑 Limpar Tudo",  command=self._clear_all,  **btn_cfg).pack(side=tk.LEFT, padx=2)
         tk.Button(toolbar, text="↩ Desfazer",     command=self._undo,       **btn_cfg).pack(side=tk.LEFT, padx=2)
 
@@ -636,6 +694,7 @@ class ColorCalibrationApp(tk.Tk):
             font=("Helvetica", 9),
         )
         method_menu.pack(side=tk.LEFT, padx=4)
+        method_menu.bind("<<ComboboxSelected>>", lambda e: self._encoding_changed())
 
         ttk.Separator(toolbar, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=6)
 
@@ -648,7 +707,7 @@ class ColorCalibrationApp(tk.Tk):
         self._btn_calibrate.pack(side=tk.LEFT, padx=2)
 
         self._btn_save = tk.Button(
-            toolbar, text="💾 Salvar", command=self._save_results,
+            toolbar, text="💾 Exportar Spinnaker", command=self._save_results,
             bg="#225577", fg="white", relief=tk.FLAT, padx=8, pady=3,
             font=("Helvetica", 9), activebackground="#4477aa",
             activeforeground="white", cursor="hand2", state=tk.DISABLED,
@@ -664,6 +723,7 @@ class ColorCalibrationApp(tk.Tk):
         controls = tk.Frame(self, bg="#3c3c3c")
         controls.pack(fill=tk.X)
         tk.Button(controls, text="Abrir par estéreo", command=self._open_stereo).pack(side=tk.LEFT, padx=4)
+        tk.Button(controls, text="Config. Bayer12p", command=self._configure_raw).pack(side=tk.LEFT, padx=4)
         camera_menu = ttk.Combobox(controls, textvariable=self._camera_var,
                                   values=["Esquerda", "Direita"], state="readonly", width=12)
         camera_menu.pack(side=tk.LEFT, padx=4)
@@ -674,6 +734,32 @@ class ColorCalibrationApp(tk.Tk):
                  length=180).pack(side=tk.LEFT)
         tk.Label(controls, text="Calibração usa a imagem original. ≥8 patches por câmera.",
                  bg="#3c3c3c", fg="#ccc").pack(side=tk.LEFT, padx=8)
+
+        detection = tk.Frame(self, bg="#3c3c3c")
+        detection.pack(fill=tk.X)
+        tk.Button(detection, text="Multi-imagem / distâncias", command=self._open_multi_image).pack(side=tk.LEFT, padx=4)
+        tk.Button(detection, text="Importar / testar CCM", command=self._open_ccm_test).pack(side=tk.LEFT, padx=4)
+        tk.Button(detection, text="Detectar 24 patches", command=self._auto_mark).pack(side=tk.LEFT, padx=4, pady=2)
+        tk.Button(detection, text="4 cantos → 24 caixas", command=self._mark_corners).pack(side=tk.LEFT, padx=4)
+        tk.Label(detection, text="Câmera atual • revise as caixas antes de calibrar • Esc cancela",
+                 bg="#3c3c3c", fg="#ccc").pack(side=tk.LEFT, padx=8)
+
+        capture = tk.Frame(self, bg="#3c3c3c")
+        capture.pack(fill=tk.X)
+        tk.Button(capture, text="Imagem + JSON separado", command=self._open_image_with_json).pack(side=tk.LEFT, padx=4)
+        tk.Label(capture, text="Entrada:", bg="#3c3c3c", fg="white").pack(side=tk.LEFT)
+        encoding_menu = ttk.Combobox(capture, textvariable=self._input_encoding,
+            values=["Linear", "sRGB", "Gamma câmera"], state="readonly", width=14)
+        encoding_menu.pack(side=tk.LEFT, padx=4)
+        encoding_menu.bind("<<ComboboxSelected>>", lambda e: self._encoding_changed())
+        self._encoding_menu = encoding_menu
+        tk.Label(capture, text="Calibrar / exportar:", bg="#3c3c3c", fg="white").pack(side=tk.LEFT)
+        selection = ttk.Combobox(capture, textvariable=self._export_selection,
+            values=["Câmera atual", "Todas carregadas"], state="readonly", width=17)
+        selection.pack(side=tk.LEFT, padx=4)
+        selection.bind("<<ComboboxSelected>>", lambda e: self._update_status())
+        tk.Label(self, textvariable=self._identity_var, anchor=tk.W,
+                 bg="#333", fg="#ccc").pack(fill=tk.X, padx=4)
 
         # ── main area: image + sidebar ────────────────────────────────────────
         main = tk.PanedWindow(self, orient=tk.HORIZONTAL, bg=self.BG_DARK,
@@ -767,34 +853,151 @@ class ColorCalibrationApp(tk.Tk):
 
     # ── event handlers ────────────────────────────────────────────────────────
 
-    def _open_image(self):
-        path = filedialog.askopenfilename(
-            title="Abrir Imagem do Gráfico Macbeth",
-            filetypes=[("Imagens", "*.png *.jpg *.jpeg *.bmp *.tiff *.tif"),
-                       ("Todos os arquivos", "*.*")]
-        )
+    def _open_ccm_test(self):
+        window = getattr(self, "_ccm_test_window", None)
+        if window is not None and window.winfo_exists():
+            window.deiconify()
+            window.lift()
+            return
+        if __package__:
+            from .ccm_image_test_gui import CcmTestWindow
+        else:
+            from ccm_image_test_gui import CcmTestWindow
+        self._ccm_test_window = CcmTestWindow(self)
+
+    def _open_multi_image(self):
+        window = getattr(self, "_multi_window", None)
+        if window is not None and window.winfo_exists():
+            window.deiconify()
+            window.lift()
+            return
+        if __package__:
+            from .multi_image_color_gui import MultiImageWindow
+        else:
+            from multi_image_color_gui import MultiImageWindow
+        self._multi_window = MultiImageWindow(self)
+
+    def _configure_raw(self):
+        config=ask_raw_settings(self,self._raw_defaults)
+        if config is not None:
+            self._raw_defaults=config
+            self._raw_configs.clear()
+            self._status_var.set('Parâmetros Bayer12p atualizados para arquivos sem JSON. Reabra a imagem para aplicar.')
+
+    def _raw_settings_for(self,path):
+        return raw_settings(path,self._raw_configs.get(str(path),self._raw_defaults),
+                            getattr(self,'_metadata_paths',{}).get(str(path)))
+
+    def _read_image(self, path, raw_config=None, metadata_path=None):
+        metadata_path=metadata_path or getattr(self,'_metadata_paths',{}).get(str(path))
+        defaults=raw_config or self._raw_configs.get(str(path),self._raw_defaults)
+        metadata=read_capture_metadata(path,metadata_path)
+        try:
+            image=read_color_image(path,defaults,metadata_path)
+        except MissingRawMetadata:
+            config=ask_raw_settings(self,self._raw_defaults)
+            if config is None:
+                raise ValueError('Abertura Bayer cancelada.')
+            self._raw_defaults=config
+            defaults=config
+            image=read_color_image(path,config,metadata_path)
+        if is_raw(path):self._raw_configs[str(path)]=raw_settings(path,defaults,metadata_path)
+        if metadata_path:
+            if not hasattr(self,'_metadata_paths'):
+                self._metadata_paths={}
+            self._metadata_paths[str(path)]=metadata_path
+        self._capture_metadata[str(path)]=metadata
+        return image
+
+    def _open_image(self, path=None):
+        if not path:
+            path = filedialog.askopenfilename(title="Abrir imagem, JSON de captura ou conjunto",
+                                              filetypes=SESSION_TYPES)
         if not path:
             return
-        img = cv2.imread(path)
-        if img is None:
-            messagebox.showerror("Erro", f"Não foi possível abrir a imagem:\n{path}")
+        try:
+            image_path, json_path, data = resolve_image_input(path)
+            if image_path is None:
+                self._open_multi_image()
+                self._multi_window.load_dataset(json_path)
+                return
+            img = self._read_image(image_path, metadata_path=json_path)
+            self._remember_camera()
+            camera, _, _ = camera_identity(data, self._camera_var.get())
+            self._load_camera(camera, image_path, img)
+            if data.get('rois') is not None:
+                self._restore_rois(data['rois'])
+        except (ValueError,OSError,TypeError,cv2.error) as exc:
+            messagebox.showerror("Abrir imagem / JSON", str(exc), parent=self)
+
+    def _open_image_with_json(self):
+        image_path = filedialog.askopenfilename(parent=self,title="Selecione a imagem",filetypes=IMAGE_TYPES)
+        if not image_path:
             return
-        self._sessions = {}
-        self._load_camera(self._camera, path, img)
+        metadata_path = filedialog.askopenfilename(parent=self,title="Selecione o JSON da imagem",
+                                                   filetypes=[('Metadados JSON','*.json')])
+        if not metadata_path:
+            return
+        try:
+            image_path = str(Path(image_path).resolve())
+            image = self._read_image(image_path,metadata_path=metadata_path)
+            self._remember_camera()
+            metadata = self._capture_metadata[image_path]
+            camera, _, _ = camera_identity(metadata,self._camera_var.get())
+            self._load_camera(camera,image_path,image)
+            if metadata.get('rois') is not None:
+                self._restore_rois(metadata['rois'])
+        except (ValueError,OSError,TypeError,cv2.error) as exc:
+            messagebox.showerror("Imagem + JSON",str(exc),parent=self)
+
+    def _restore_rois(self, rois):
+        if len(rois) != 24:
+            raise ValueError('O JSON precisa conter 24 ROIs.')
+        height, width = self._cv_image.shape[:2]
+        checked = []
+        for roi in rois:
+            if roi is None:
+                checked.append(None)
+                continue
+            if len(roi) != 4 or not np.isfinite(roi).all():
+                raise ValueError('ROI inválida no JSON.')
+            x,y,w,h = map(int,roi)
+            if x<0 or y<0 or w<1 or h<1 or x+w>width or y+h>height:
+                raise ValueError('ROI fora da imagem; confira o JSON selecionado.')
+            checked.append((x,y,w,h))
+        self._img_canvas.set_rois(checked)
+        self._patch_list.update_status(checked)
+        self._invalidate_calibration()
+        self._select_patch(0)
+        self._update_status()
+
+    def _encoding_changed(self):
+        if is_raw(self._image_path):
+            self._input_encoding.set('Linear')
+        self._invalidate_calibration()
+        self._update_status()
+
+    def _selected_sessions(self):
+        if self._export_selection.get() == 'Todas carregadas':
+            return dict(self._sessions)
+        return {self._camera:self._sessions[self._camera]} if self._camera in self._sessions else {}
 
     def _remember_camera(self):
         if self._cv_image is not None:
             self._sessions[self._camera] = dict(image=self._cv_image, path=self._image_path,
                 rois=self._img_canvas.get_rois(), undo=list(self._undo_stack),
-                calib=self._calib, exposure=self._exposure.get())
+                calib=self._calib, exposure=self._exposure.get(),
+                metadata=dict(self._metadata), encoding=self._input_encoding.get())
 
     def _load_camera(self, camera, path, image):
         self._camera = camera
         self._camera_var.set(camera)
         self._cv_image, self._image_path = image, path
         self._calib = None
+        self._metadata = dict(self._capture_metadata.get(str(path), {}))
+        self._input_encoding.set(input_encoding(path,self._metadata))
         self._undo_stack = []
-        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        gray = cv2.cvtColor(display_bgr(image), cv2.COLOR_BGR2GRAY)
         level = float(np.percentile(gray, 90))
         self._exposure.set(min(5.0, max(0.0, np.log2(160.0 / max(level, 1.0)))))
         self._img_canvas.load_image(enhance_dark_preview(image, self._exposure.get()))
@@ -808,12 +1011,17 @@ class ColorCalibrationApp(tk.Tk):
         pair = []
         for camera in ("Esquerda", "Direita"):
             path = filedialog.askopenfilename(title=f"Imagem da câmera {camera}",
-                filetypes=[("Imagens", "*.png *.jpg *.jpeg *.bmp *.tiff *.tif")])
+                filetypes=IMAGE_TYPES)
             if not path:
                 return
-            image = cv2.imread(path)
-            if image is None:
-                messagebox.showerror("Erro", f"Não foi possível abrir: {path}")
+            try:
+                image = self._read_image(path)
+            except (ValueError,OSError,cv2.error) as exc:
+                messagebox.showerror("Erro", str(exc))
+                return
+            actual, _, _ = camera_identity(self._capture_metadata.get(str(path), {}),camera)
+            if actual != camera:
+                messagebox.showerror("Câmera",f"JSON identifica {actual}, mas foi selecionada {camera}.",parent=self)
                 return
             pair.append((camera, path, image))
         self._sessions = {}
@@ -834,6 +1042,8 @@ class ColorCalibrationApp(tk.Tk):
         state = self._sessions[target]
         self._camera = target
         self._cv_image, self._image_path = state["image"], state["path"]
+        self._metadata = dict(state.get("metadata", {}))
+        self._input_encoding.set(state.get("encoding", "Linear" if is_raw(state["path"]) else "sRGB"))
         self._calib, self._undo_stack = state["calib"], list(state["undo"])
         self._exposure.set(state["exposure"])
         self._img_canvas.load_image(enhance_dark_preview(self._cv_image, self._exposure.get()))
@@ -854,6 +1064,45 @@ class ColorCalibrationApp(tk.Tk):
             self._img_canvas._cv_image = enhance_dark_preview(self._cv_image, self._exposure.get())
             self._img_canvas._redraw_canvas()
 
+    def _apply_detected_rois(self, rois):
+        self._undo_stack.append(("all", self._img_canvas.get_rois()))
+        self._invalidate_calibration()
+        self._img_canvas.set_rois(rois)
+        self._patch_list.update_status(rois)
+        self._sidebar_nb.select(0)
+        self._select_patch(0)
+        self._status_var.set(f"{self._camera}: 24 caixas criadas. Revise os números e ajuste as ROIs antes de calibrar.")
+
+    def _auto_mark(self):
+        if self._cv_image is None:
+            messagebox.showinfo("Patches", "Abra uma imagem primeiro.")
+            return
+        self._status_var.set("Procurando gráfico Macbeth…")
+        self.update_idletasks()
+        try:
+            rois = detect_chart_rois(self._cv_image)
+        except ValueError as exc:
+            self._status_var.set(str(exc))
+            messagebox.showinfo("Detecção", str(exc))
+            return
+        self._apply_detected_rois(rois)
+
+    def _mark_corners(self):
+        if self._cv_image is None:
+            messagebox.showinfo("Patches", "Abra uma imagem primeiro.")
+            return
+        self._sidebar_nb.select(0)
+        self._instr_lbl.config(text="Clique nos limites externos da grade (sem moldura): superior esquerdo → superior direito → inferior direito → inferior esquerdo, na orientação dos patches 1–24. Esc cancela.")
+        self._img_canvas.start_corner_selection(self._corners_selected)
+
+    def _corners_selected(self, corners):
+        try:
+            rois = chart_rois(corners, self._cv_image.shape)
+        except ValueError as exc:
+            messagebox.showerror("Cantos inválidos", str(exc))
+            return
+        self._apply_detected_rois(rois)
+
     def _invalidate_calibration(self):
         self._calib = None
         if self._camera in self._sessions:
@@ -872,7 +1121,7 @@ class ColorCalibrationApp(tk.Tk):
 
         # sample colour and update preview
         if self._cv_image is not None:
-            roi_crop = self._cv_image[y:y+h, x:x+w]
+            roi_crop = display_bgr(self._cv_image[y:y+h, x:x+w])
             mean_bgr = np.mean(roi_crop, axis=(0, 1))
             cap_rgb = (float(mean_bgr[2]), float(mean_bgr[1]), float(mean_bgr[0]))
             self._preview.update(patch_idx, cap_rgb)
@@ -891,7 +1140,7 @@ class ColorCalibrationApp(tk.Tk):
         cap_rgb = None
         if rois[idx] is not None and self._cv_image is not None:
             x, y, w, h = rois[idx]
-            roi_crop = self._cv_image[y:y+h, x:x+w]
+            roi_crop = display_bgr(self._cv_image[y:y+h, x:x+w])
             mean_bgr = np.mean(roi_crop, axis=(0, 1))
             cap_rgb = (float(mean_bgr[2]), float(mean_bgr[1]), float(mean_bgr[0]))
         self._preview.update(idx, cap_rgb)
@@ -948,7 +1197,11 @@ class ColorCalibrationApp(tk.Tk):
             return
         self._invalidate_calibration()
         patch_idx, prev_roi = self._undo_stack.pop()
-        self._img_canvas.set_roi(patch_idx, prev_roi)
+        if patch_idx == "all":
+            self._img_canvas.set_rois(prev_roi)
+            patch_idx = 0
+        else:
+            self._img_canvas.set_roi(patch_idx, prev_roi)
         self._patch_list.update_status(self._img_canvas.get_rois())
         self._select_patch(patch_idx)
         self._update_status()
@@ -958,85 +1211,88 @@ class ColorCalibrationApp(tk.Tk):
             messagebox.showwarning("Aviso", "Carregue uma imagem primeiro.")
             return
         self._remember_camera()
-        for camera, state in self._sessions.items():
-            count = sum(r is not None for r in state["rois"])
-            if count < 8:
-                messagebox.showwarning("Patches insuficientes",
-                    f"{camera}: {count}/24 patches. Defina ao menos 8 patches por câmera.")
+        selected = self._selected_sessions()
+        for camera, state in selected.items():
+            if sum(r is not None for r in state['rois']) < 8:
+                messagebox.showwarning("Patches insuficientes",f"{camera}: defina ≥8 patches, incluindo neutros 19–23.")
                 return
-        self._status_var.set("Calculando CCM…")
+        self._status_var.set("Calculando CCM em luz linear…")
         self.update_idletasks()
         try:
             results = {}
-            for camera, state in self._sessions.items():
+            for camera, state in selected.items():
+                linear = linearize_image(state['image'],state['encoding'],state['metadata'])
+                colors, valid = sample_image(linear,state['rois'],'Linear')
+                if valid.sum()<8:
+                    raise ValueError(f'{camera}: menos de 8 patches válidos; verifique sombras e saturação.')
                 calib = ColorCalibration(target_type="standard_srgb")
-                calib.extract_patches_from_rois(state["image"], state["rois"])
-                calib.solve_ccm(method=self._ccm_method.get())
+                calib.set_source_matrix(np.nan_to_num(colors).T*255.0,linear=True,valid=valid)
+                # Mild regularization limits extreme corrections on weak charts.
+                calib.solve_ccm(method=self._ccm_method.get(),regularization=0.05)
                 results[camera] = calib
             for camera, calib in results.items():
-                self._sessions[camera]["calib"] = calib
-            self._calib = results[self._camera]
-            self._results_panel.show_results(self._calib)
-            self._ccm_panel.update(self._calib)
-            self._sidebar_nb.select(1)
-            self._btn_save.config(state=tk.NORMAL)
-            self._status_var.set("Calibração concluída: " + ", ".join(results) +
-                ". Troque a câmera para ver seus resultados.")
+                self._sessions[camera]['calib'] = calib
+            self._calib = self._sessions[self._camera]['calib']
+            if self._calib is not None:
+                self._results_panel.show_results(self._calib)
+                self._ccm_panel.update(self._calib)
+                self._sidebar_nb.select(1)
+            self._update_status()
+            self._status_var.set("Calibração linear concluída: " + ", ".join(results) + ". Exporte os parâmetros Spinnaker.")
         except Exception as exc:
             messagebox.showerror("Erro na calibração", str(exc))
             self._status_var.set(f"Erro: {exc}")
 
     def _save_results(self):
-        if self._calib is None:
-            messagebox.showwarning("Aviso", "Execute a calibração antes de salvar.")
-            return
-
         self._remember_camera()
-        if any(state["calib"] is None for state in self._sessions.values()):
-            messagebox.showwarning("Aviso", "Calibre todas as câmeras antes de salvar.")
+        selected = self._selected_sessions()
+        if not selected or any(state['calib'] is None for state in selected.values()):
+            messagebox.showwarning("Aviso", "Calibre as câmeras selecionadas antes de exportar.")
             return
-        out_dir = filedialog.askdirectory(title="Selecione o diretório de saída",
+        try:
+            configs = {camera:calibration_config(state['calib'],camera,state['metadata'],[state['path']])
+                       for camera,state in selected.items()}
+        except ValueError as exc:
+            messagebox.showerror('Exportar Spinnaker',str(exc),parent=self)
+            return
+        out_dir = filedialog.askdirectory(title="Exportar configuração Spinnaker",
                                           initialdir=os.path.dirname(self._image_path) or ".")
         if not out_dir:
             return
         try:
-            saved = []
-            stereo = len(self._sessions) == 2
-            if stereo:
-                yaml_name = "stereo_color_ccm.yaml"
-                with open(os.path.join(out_dir, yaml_name), "w", encoding="utf-8") as f:
-                    for camera, side in (("Esquerda", "left"), ("Direita", "right")):
-                        matrix = self._sessions[camera]["calib"].CCM
-                        values = np.asarray(matrix, dtype=float).reshape(9).tolist()
-                        f.write(f"color_ccm_{side}: {json.dumps(values, allow_nan=False)}\n")
-                saved.append(yaml_name)
-            for camera, state in self._sessions.items():
-                base = os.path.splitext(os.path.basename(state["path"]))[0]
-                if len(self._sessions) == 2:
-                    base += "_left" if camera == "Esquerda" else "_right"
-                calib = state["calib"]
-                if not stereo:
-                    calib.export_flir_yaml(os.path.join(out_dir, f"{base}_flir_ccm.yaml"))
-                calib.plot_calibration_results(os.path.join(out_dir, f"{base}_calibration_results.png"))
-                with open(os.path.join(out_dir, f"{base}_apply_flir_ccm.py"), "w", encoding="utf-8") as f:
-                    f.write(calib.generate_pyspin_snippet())
-                saved.append(base)
-            messagebox.showinfo("Salvo com sucesso", f"YAML, plot e script PySpin salvos em:\n{out_dir}\n" + "\n".join(saved))
-            self._status_var.set(f"Resultados salvos em: {out_dir}")
-        except Exception as exc:
-            messagebox.showerror("Erro ao salvar", str(exc))
+            saved=[]
+            for camera, state in selected.items():
+                config=configs[camera]
+                identity=config['camera']
+                prefix='color_' + identity['side'] + ('_'+identity['serial'] if identity['serial'] else '')
+                files=export_spinnaker_bundle(out_dir,prefix,config)
+                saved.extend(f.name for f in files)
+                state['calib'].plot_calibration_results(os.path.join(out_dir,prefix+'_calibration_results.png'))
+            messagebox.showinfo('Spinnaker', 'Configurações e scripts PySpin salvos em:\n'+out_dir+'\n'+
+                '\n'.join(saved)+'\nOs scripts mostram a configuração; use --apply para aplicar à câmera.',parent=self)
+            self._status_var.set('Exportado: '+', '.join(configs))
+        except (OSError,ValueError) as exc:
+            messagebox.showerror('Exportar Spinnaker',str(exc),parent=self)
 
     # ── helpers ───────────────────────────────────────────────────────────────
 
     def _update_status(self):
+        raw_input = is_raw(self._image_path)
+        if raw_input:
+            self._input_encoding.set('Linear')
+        self._encoding_menu.configure(state='disabled' if raw_input else 'readonly')
         rois = self._img_canvas.get_rois()
         n_set = sum(1 for r in rois if r is not None)
         self._remember_camera()
-        ready = bool(self._sessions) and all(sum(r is not None for r in state["rois"]) >= 8
-                                            for state in self._sessions.values())
+        selected = self._selected_sessions()
+        ready = bool(selected) and all(sum(r is not None for r in state['rois']) >= 8
+                                       for state in selected.values())
         self._btn_calibrate.config(state=tk.NORMAL if ready else tk.DISABLED)
-        self._btn_save.config(state=tk.NORMAL if self._sessions and all(
-            state["calib"] is not None for state in self._sessions.values()) else tk.DISABLED)
+        self._btn_save.config(state=tk.NORMAL if selected and all(
+            state['calib'] is not None for state in selected.values()) else tk.DISABLED)
+        _,serial,model = camera_identity(self._metadata,self._camera)
+        self._identity_var.set(f"{self._camera} • {model or 'Modelo não informado'} • serial {serial or 'não informado'} • "
+                               f"{self._input_encoding.get()} • JSON {'carregado' if self._metadata else 'não encontrado'}")
         self.title(f"Calibração de Cor Macbeth — {self._camera} — {os.path.basename(self._image_path)}")
         if self._cv_image is not None:
             self._status_var.set(

@@ -1,7 +1,3 @@
-import reportlab
-from reportlab.lib.pagesizes import A4, landscape
-from reportlab.pdfgen import canvas
-from reportlab.lib.colors import CMYKColor
 
 import numpy as np
 
@@ -65,6 +61,9 @@ def get_standard_srgb_matrix(normalized=False):
     return (np.array(rgb_list, dtype=np.float64) * scale).T  # Forma: (3, 24)
 
 def gerar_macbeth_chart_cmyk(nome_arquivo="macbeth_chart_cmyk.pdf"):
+    from reportlab.lib.pagesizes import A4, landscape
+    from reportlab.pdfgen import canvas
+    from reportlab.lib.colors import CMYKColor
     macbeth_patches = MACBETH_PATCHES
 
     # Criar canvas em orientação Paisagem (A4)
