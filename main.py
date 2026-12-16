@@ -4,11 +4,12 @@ import yaml
 import numpy as np
 import cv2
 from itertools import combinations
-# Assuming src.charuco_calibration and src.extrinsic_calibration are in PYTHONPATH
-from src.charuco_calibration import CharucoCalibration
-from src.extrinsic_calibration import ExtrinsicCalib
+from src.calibration.charuco_calibration import CharucoCalibration
+from src.calibration.extrinsic_calibration import ExtrinsicCalib
+from src.stereo_color.color_calibration import ColorCalibration, simulate_synthetic_chart_image
+from src.color_calibration_gui import launch_gui
+from src.calibration import launch_calibration_gui
 import matplotlib.pyplot as plt
-from mpl_toolkits.mplot3d import Axes3D
 
 def load_images(path, camera_disk_ids):
     """
@@ -351,7 +352,72 @@ def process_camera_pair(cam1, cam2, extrinsic, mad_multiplier=1):
     print()
     return valid_indices
 
+def calibrate_flir_color(
+    image_path: str = None,
+    target_type: str = "standard_srgb",
+    method: str = "white_point_preserving",
+    use_gui: bool = True,
+    interactive: bool = False,
+    output_yaml: str = "camera_parameters/flir_color_correction.yaml",
+    output_plot: str = "output/color_calibration_results.png",
+    simulate: bool = False
+):
+    """
+    Executa a calibração de cor da câmera FLIR usando o gráfico Macbeth ColorChecker.
+    Calcula a Matriz de Correção de Cor (CCM) e exporta os parâmetros compatíveis
+    com a nota de aplicação da FLIR:
+    https://www.teledynevisionsolutions.com/support/support-center/application-note/iis/using-color-correction/
+
+    :param use_gui: Se True (padrão), abre a GUI interativa de seleção de patches.
+                    Se False, modo headless (simulate ou interactive cv2).
+    """
+    if use_gui:
+        launch_gui()
+        return
+
+    # ── modo headless ─────────────────────────────────────────────────────────
+    calib = ColorCalibration(target_type=target_type)
+
+    if simulate or image_path is None:
+        print("Executando calibração de cor em modo de simulação...")
+        img, corners = simulate_synthetic_chart_image()
+        calib.extract_patches_from_corners(img, corners)
+    else:
+        if not os.path.exists(image_path):
+            raise FileNotFoundError(f"Imagem não encontrada: {image_path}")
+        img = cv2.imread(image_path)
+        if interactive:
+            calib.extract_patches_interactive(img)
+        else:
+            h, w = img.shape[:2]
+            corners = np.array([[0, 0], [w - 1, 0], [w - 1, h - 1], [0, h - 1]], dtype=np.float32)
+            calib.extract_patches_from_corners(img, corners)
+
+    ccm = calib.solve_ccm(method=method)
+    metrics = calib.evaluate_metrics()
+
+    print("\n" + "=" * 60)
+    print("CALIBRAÇÃO DE COR FLIR CONCLUÍDA")
+    print("=" * 60)
+    print(f"Matriz CCM calculada:\n{ccm}")
+    print(f"RMSE RGB: {metrics['rmse_before']:.2f} -> {metrics['rmse_after']:.2f} ({metrics['improvement_pct']:.1f}% melhoria)")
+    print(f"Delta E CIE76 Médio: {metrics['delta_e_mean_before']:.2f} -> {metrics['delta_e_mean_after']:.2f}")
+    print("=" * 60)
+
+    calib.export_flir_yaml(output_yaml)
+    calib.plot_calibration_results(output_plot)
+
+    pyspin_code = calib.generate_pyspin_snippet()
+    pyspin_path = os.path.join(os.path.dirname(output_yaml), "apply_flir_ccm.py")
+    with open(pyspin_path, "w", encoding="utf-8") as f:
+        f.write(pyspin_code)
+    print(f"Script PySpin gerado em: {pyspin_path}")
+    return calib
+
 if __name__ == '__main__':
+    # ── Camera Calibration GUI (ChArUco review, filtering, rectification, export)
+    # launch_calibration_gui()
+
     # ATUALIZE ESTE CAMINHO para o diretório que contém as pastas 'Passive' e 'Active'
     base_path = '/home/daniel/Pictures/image_logs/MULTI/20250814' 
 
@@ -361,4 +427,4 @@ if __name__ == '__main__':
 
     # Para usar os parâmetros (hardcoded ou calibrados na hora) e calcular transformações extrínsecas:
     print("\nIniciando cálculo de marcadores Charuco e transformações extrínsecas...")
-    charuco_markers(base_path, Calibration=True, mad_multiplier=1.5) 
+    charuco_markers(base_path, Calibration=True, mad_multiplier=1.5)
